@@ -1,101 +1,107 @@
-from utils.nominatim import query_nominatim
-from utils.overpass import query_overpass
-import streamlit as st
-import requests
+import os
 import time
 
-INTEREST_TO_TAGS = {
-    "food": [
-        ("amenity", "restaurant|cafe|fast_food")
-    ],
+import requests
+import streamlit as st
+from dotenv import load_dotenv
 
-    "museums": [
-        ("tourism", "museum|gallery")
-    ],
+load_dotenv()
 
-    "outdoors": [
-        ("leisure", "park|nature_reserve"),
-        ("natural", "peak|beach|waterfall")
-    ],
-
-    "history": [
-        ("historic", "castle|monument|memorial|ruins")
-    ],
-
-    "entertainment": [
-        ("amenity", "cinema|theatre")
-    ],
-
-    "shopping": [
-        ("shop", "mall|supermarket")
-    ],
-
-    "accommodation": [
-        ("tourism", "hotel|hostel")
-    ]
+HEADERS = {
+    "User-Agent": "MyTripPlanner/1.0"
 }
 
-@st.cache_data(ttl=3600)
-def geocode_city(city_name):
-    response = query_nominatim(city_name)
+GEOCODE_URL = "https://api.geoapify.com/v1/geocode/search"
+PLACES_URL = "https://api.geoapify.com/v2/places"
 
-    if not response:
-        raise ValueError(f"Could not find ${city}")
-    
-    return float(response[0]["lat"]), float(response[0]["lon"])
+# Geoapify place categories for each interest in the app.
+# Full list: https://apidocs.geoapify.com/docs/places/#categories
+INTEREST_TO_CATEGORIES = {
+    "food": "catering.restaurant,catering.cafe,catering.fast_food",
+    "museums": "entertainment.museum,entertainment.culture.gallery",
+    "nature": "leisure.park,natural,national_park",
+    "outdoors": "leisure.park,natural,national_park",
+    "history": "tourism.sights,heritage",
+    "entertainment": "entertainment.cinema,entertainment.culture.theatre",
+    "shopping": "commercial.shopping_mall,commercial.supermarket,commercial.marketplace",
+    "accommodation": "accommodation.hotel,accommodation.hostel",
+}
 
-def build_overpass_query(lat, lon, interest):
-    tags = INTEREST_TO_TAGS.get(interest.lower(), [])
 
-    print('tag', tags)
-    query_parts = []
-    for key, values in tags:
-        for value in values.split("|"):
-            query_parts.append(
-                f'node["{key}"="{value}"](around:5000,{lat},{lon});'
-            )
-    
-    query = f"""
-    [out:json];
-    (
-        {" ".join(query_parts)}
-    );
-    out;
-    """
+def get_api_key():
+    key = os.getenv("GEOAPIFY_API_KEY")
+    if not key:
+        raise RuntimeError("GEOAPIFY_API_KEY is missing from your .env file")
+    return key
 
-    return query
 
-@st.cache_data(ttl=3600)
-def search_pois(city, interest):
-    lat, lon = geocode_city(city)
-    query= build_overpass_query(lat, lon, interest)
+def geoapify_get(url, params):
+    params = {**params, "apiKey": get_api_key()}
 
     for attempt in range(3):
         try:
-            data = query_overpass(query)
-            break
+            response = requests.get(url, params=params, headers=HEADERS, timeout=15)
+            response.raise_for_status()
+            return response.json()
         except requests.RequestException as e:
+            print(f"Geoapify request failed (attempt {attempt + 1}/3): {e}")
             if attempt == 2:
-                raise Exception(
-                    f"Unable to retrieve POIs after 3 attempts: ${e}"
-                )
-            
-            time.sleep(2)
+                raise
+            time.sleep(1)
+
+
+@st.cache_data(ttl=3600)
+def geocode_city(city_name):
+    data = geoapify_get(GEOCODE_URL, {"text": city_name, "limit": 1, "format": "json"})
+
+    if not data.get("results"):
+        raise ValueError(f"Could not find {city_name}")
+
+    place = data["results"][0]
+    return float(place["lat"]), float(place["lon"])
+
+
+def osm_url(props, lat, lon):
+    raw = props.get("datasource", {}).get("raw", {})
+    osm_types = {"n": "node", "w": "way", "r": "relation"}
+    osm_type = osm_types.get(raw.get("osm_type"))
+    if osm_type and raw.get("osm_id"):
+        return f"https://www.openstreetmap.org/{osm_type}/{abs(raw['osm_id'])}"
+    return f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=18/{lat}/{lon}"
+
+
+@st.cache_data(ttl=3600)
+def search_pois(city, interest):
+    categories = INTEREST_TO_CATEGORIES.get(interest.lower())
+    if not categories:
+        print(f"No categories for interest '{interest}'")
+        return []
+
+    lat, lon = geocode_city(city)
+
+    data = geoapify_get(PLACES_URL, {
+        "categories": categories,
+        "filter": f"circle:{lon},{lat},5000",
+        "bias": f"proximity:{lon},{lat}",
+        "limit": 50,
+    })
 
     results = []
 
-    for item in data["elements"]:
-        tags = item.get("tags", {})
+    for feature in data.get("features", []):
+        props = feature.get("properties", {})
+        if not props.get("name"):
+            continue
 
         results.append({
-            "poi_id": item["id"],
-            "name": tags.get("name", "Unnamed"),
+            "poi_id": props["place_id"],
+            "name": props["name"],
             "category": interest,
-            "lat": item["lat"],
-            "lon": item["lon"],
-            "url": f"https://www.openstreetmap.org/node/{item['id']}"
+            "lat": props["lat"],
+            "lon": props["lon"],
+            "address": props.get("formatted", ""),
+            "url": osm_url(props, props["lat"], props["lon"]),
         })
 
-
-    results = results[:50]
+    print(f"Found {len(results)} places for {city} / {interest}")
     return results

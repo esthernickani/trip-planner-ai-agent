@@ -1,7 +1,6 @@
 .env
 .venv/
 __pycache__/
-data/app_state.json
-data/cache/
+data/
 *.pyc
 .DS_Store
